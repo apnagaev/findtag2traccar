@@ -1,0 +1,30 @@
+# Local settings (only the example belongs in Git)
+.env
+.env.*
+*.env
+*.env.*
+!.env.example
+.envrc
+config/
+state/
+*.retry
+*.vault
+*.pem
+*.key
+*.p12
+*.jks
+*.log
+*.swp
+*~
+__pycache__/
+*.pyc
+.venv/
+# Generated artifacts
+*.tar
+*.tar.gz
+image.sha256
+bridge.jar
+out/
+out-test/
+.idea/
+.vscode/
