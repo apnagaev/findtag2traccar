@@ -1,0 +1,240 @@
+---
+- name: FindTag → Traccar
+  hosts: docker
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+
+  pre_tasks:
+    - name: Проверить выбор одного узла
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all | length == 1
+        fail_msg: "Укажи --limit с одним хостом группы docker. Два независимых экземпляра будут дублировать точки."
+
+    - name: Прочитать и проверить локальный .env на управляющем узле
+      ansible.builtin.set_fact:
+        ft: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/.env', rstrip=false) | findtag_env }}"
+        cacheable: false
+      no_log: true
+
+    - name: Сообщить об ошибке .env без вывода значений
+      ansible.builtin.fail:
+        msg: "{{ ft.validation_error }}"
+      when: ft.validation_error is defined
+
+    - name: Определить каталог приложения и режим
+      ansible.builtin.set_fact:
+        ft_dir: "{{ ft.FT_ROOT }}"
+        ft_discover: "{{ ft.links_tsv | length == 0 }}"
+
+    - name: Показать план выполнения
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} · {{ ft_dir }} · {{ ft.FT_REF }} ·
+          {{ 'только список меток' if ft_discover else 'сборка и запуск' }}
+
+    - name: Завершить проверку параметров без изменения хоста
+      ansible.builtin.meta: end_play
+      when: ansible_check_mode
+
+  tasks:
+    - name: Проверить Git и доступ к Docker Engine
+      ansible.builtin.command:
+        argv: "{{ item }}"
+      loop:
+        - [git, --version]
+        - [docker, version]
+      changed_when: false
+
+    - name: Определить версию Compose
+      ansible.builtin.command: docker compose version --short
+      register: ft_compose_version
+      changed_when: false
+
+    - name: Проверить поддержку docker compose up --wait
+      ansible.builtin.assert:
+        that: (ft_compose_version.stdout | trim | regex_replace('^v', '') | split('-') | first) is version('2.20.0', '>=')
+        fail_msg: "Нужен Docker Compose v2.20 или новее."
+
+    - name: Подготовить отдельный каталог
+      ansible.builtin.file:
+        path: "{{ ft_dir }}"
+        state: directory
+        mode: '0750'
+
+    - name: Получить исходники с GitHub на Docker-узле
+      ansible.builtin.git:
+        repo: "{{ ft.FT_REPO_URL }}"
+        dest: "{{ ft_dir }}/src"
+        version: "{{ ft.FT_REF }}"
+        update: true
+        force: false
+        recursive: false
+      environment:
+        GIT_TERMINAL_PROMPT: '0'
+      register: ft_git
+
+    - name: Привязать образ к коммиту
+      ansible.builtin.set_fact:
+        ft_image: "local/findtag2traccar:{{ ft_git.after }}"
+
+    - name: Проверить наличие образа этой версии
+      ansible.builtin.command:
+        argv: [docker, image, ls, --quiet, --no-trunc, "{{ ft_image }}"]
+      register: ft_local_image
+      changed_when: false
+
+    - name: Собрать контейнер из исходников на Docker-узле
+      ansible.builtin.command:
+        chdir: "{{ ft_dir }}/src"
+        argv: [docker, build, --tag, "{{ ft_image }}", .]
+      when: ft_local_image.stdout | trim | length == 0
+      register: ft_build
+
+    - name: Показать версию
+      ansible.builtin.debug:
+        msg: "{{ ft_image }}"
+
+    - name: Получить список меток без изменения рабочего контейнера
+      when: ft_discover
+      block:
+        - name: Создать временный каталог для входа
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: findtag-discover-
+          register: ft_tmp
+
+        - name: Передать учётные данные только на время опроса
+          ansible.builtin.copy:
+            dest: "{{ ft_tmp.path }}/account"
+            content: "{{ ft.FINDTAG_USERNAME }}\n{{ ft.FINDTAG_PASSWORD }}\n"
+            owner: "{{ ft.FT_UID }}"
+            group: "{{ ft.FT_GID }}"
+            mode: '0600'
+          no_log: true
+          diff: false
+
+        - name: Запросить имена меток и варианты привязки
+          ansible.builtin.command:
+            argv:
+              - docker
+              - run
+              - --rm
+              - --read-only
+              - --cap-drop=ALL
+              - --security-opt=no-new-privileges
+              - --tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+              - "--user={{ ft.FT_UID }}:{{ ft.FT_GID }}"
+              - "--mount=type=bind,src={{ ft_tmp.path }}/account,dst=/run/findtag/account,readonly"
+              - "{{ ft_image }}"
+              - discover
+          register: ft_inventory
+          changed_when: false
+
+        - name: Выбрать нужные пары из списка
+          ansible.builtin.debug:
+            msg: "{{ ft_inventory.stdout_lines + ['Укажи нужные пары через запятую в FINDTAG_LINKS, проверь TRACCAR_URL и запусти плейбук ещё раз.'] }}"
+
+      always:
+        - name: Удалить временные данные входа
+          ansible.builtin.file:
+            state: absent
+            path: "{{ ft_tmp.path }}"
+          when: ft_tmp.path is defined
+
+    - name: Развернуть выбранные метки
+      when: not ft_discover
+      block:
+        - name: Создать закрытый каталог конфигурации
+          ansible.builtin.file:
+            state: directory
+            path: "{{ ft_dir }}/config"
+            mode: '0700'
+
+        - name: Подготовить постоянное состояние вне Git
+          ansible.builtin.file:
+            state: directory
+            path: "{{ ft_dir }}/state"
+            owner: "{{ ft.FT_UID }}"
+            group: "{{ ft.FT_GID }}"
+            mode: '0700'
+
+        - name: Установить Compose из той же версии Git
+          ansible.builtin.copy:
+            remote_src: true
+            src: "{{ ft_dir }}/src/compose.yaml"
+            dest: "{{ ft_dir }}/compose.yaml"
+            mode: '0640'
+          register: ft_compose
+
+        - name: Передать в Compose только параметры запуска
+          ansible.builtin.copy:
+            dest: "{{ ft_dir }}/.env"
+            mode: '0600'
+            content: |
+              FT_IMAGE={{ ft_image }}
+              FT_UID={{ ft.FT_UID }}
+              FT_GID={{ ft.FT_GID }}
+              TRACCAR_URL={{ ft.TRACCAR_URL }}
+              TRACCAR_METHOD={{ ft.TRACCAR_METHOD }}
+              INTERVAL_SECONDS={{ ft.INTERVAL_SECONDS }}
+          register: ft_runtime
+          diff: false
+
+        - name: Создать файл с учётными данными вне контекста сборки
+          ansible.builtin.copy:
+            dest: "{{ ft_dir }}/config/account"
+            content: "{{ ft.FINDTAG_USERNAME }}\n{{ ft.FINDTAG_PASSWORD }}\n"
+            owner: "{{ ft.FT_UID }}"
+            group: "{{ ft.FT_GID }}"
+            mode: '0600'
+          no_log: true
+          diff: false
+          register: ft_account
+
+        - name: Сохранить соответствия меток и устройств Traccar
+          ansible.builtin.copy:
+            dest: "{{ ft_dir }}/config/links.tsv"
+            content: "{{ ft.links_tsv }}"
+            owner: "{{ ft.FT_UID }}"
+            group: "{{ ft.FT_GID }}"
+            mode: '0600'
+          no_log: true
+          diff: false
+          register: ft_links
+
+        - name: Проверить итоговый Compose
+          ansible.builtin.command:
+            chdir: "{{ ft_dir }}"
+            argv: [docker, compose, --env-file, .env, -f, compose.yaml, config, --quiet]
+          changed_when: false
+
+        - name: Проверить состояние перед запуском
+          ansible.builtin.command:
+            chdir: "{{ ft_dir }}"
+            argv: [docker, compose, --env-file, .env, -f, compose.yaml, ps, --status, running, --quiet, findtag]
+          changed_when: false
+          register: ft_running
+
+        - name: Запустить сервис и дождаться успешной синхронизации
+          vars:
+            ft_up:
+              - docker
+              - compose
+              - --env-file
+              - .env
+              - -f
+              - compose.yaml
+              - up
+              - --detach
+              - --no-build
+              - --wait
+              - --wait-timeout
+              - "{{ ft.FT_WAIT_SECONDS }}"
+            ft_recreate: "{{ ft_account.changed or ft_links.changed }}"
+          ansible.builtin.command:
+            chdir: "{{ ft_dir }}"
+            argv: "{{ ft_up + (['--force-recreate'] if ft_recreate else []) + ['findtag'] }}"
+          changed_when: >-
+            ft_running.stdout | trim | length == 0 or ft_recreate or ft_compose.changed
+            or ft_runtime.changed or ft_build.changed

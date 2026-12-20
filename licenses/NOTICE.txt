@@ -1,0 +1,1 @@
+Kotlin Standard Library 2.2.0 © JetBrains s.r.o. and Kotlin Programming Language contributors. Apache License 2.0.

@@ -1,0 +1,6 @@
+all:
+  children:
+    docker:
+      hosts:
+        docker1.example.org:
+        docker2.example.org:

@@ -1,0 +1,48 @@
+name: findtag2traccar
+services:
+  findtag:
+    image: ${FT_IMAGE:?Missing FT_IMAGE}
+    pull_policy: never
+    restart: unless-stopped
+    user: "${FT_UID:?}:${FT_GID:?}"
+    environment:
+      TRACCAR_URL: "${TRACCAR_URL:?Missing OsmAnd endpoint}"
+      TRACCAR_METHOD: "${TRACCAR_METHOD:?}"
+      INTERVAL_SECONDS: "${INTERVAL_SECONDS:?}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    volumes:
+      - type: bind
+        source: ./config/account
+        target: /run/findtag/account
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./config/links.tsv
+        target: /run/findtag/links.tsv
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./state
+        target: /state
+        bind:
+          create_host_path: false
+    mem_limit: 256m
+    pids_limit: 100
+    stop_grace_period: 25s
+    healthcheck:
+      test: ["CMD", "/usr/bin/java", "-Xmx32m", "-XX:-UsePerfData", "-cp", "/app/bridge.jar:/app/lib/*", "biz.nagaev.tagbridge.Service", "health"]
+      start_period: 90s
+      interval: 20s
+      timeout: 15s
+      retries: 3
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "3"

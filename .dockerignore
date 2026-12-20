@@ -1,0 +1,10 @@
+**
+!Dockerfile
+!lib/
+!lib/**
+!src/
+!src/**
+!licenses/
+!licenses/**
+!build.sh
+!checksums.txt

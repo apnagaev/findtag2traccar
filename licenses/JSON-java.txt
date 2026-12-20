@@ -1,0 +1,4 @@
+JSON-java 20250517 (org.json:json:20250517)
+Released into the public domain.
+https://github.com/stleary/JSON-java/blob/20250517/LICENSE
+https://repo.maven.apache.org/maven2/org/json/json/20250517/
