@@ -82,11 +82,15 @@ final class CloudFixture {
         };
         Service s=new Service(state,state.resolve("links.tsv"),cloud,"https://target.invalid","POST",300,sink);
         ByteArrayOutputStream inventory=new ByteArrayOutputStream();
-        Service.discover(cloud,new PrintStream(inventory,true,StandardCharsets.UTF_8));
+        Service.discover(cloud,new PrintStream(inventory,true,StandardCharsets.UTF_8),Map.of());
         String output=inventory.toString(StandardCharsets.UTF_8);
         if(!output.contains(tag.ref()+":") || output.contains(FAKE) || output.contains("unit-test")
                 || output.contains("fixture-only") || sent!=0)throw new AssertionError("discovery privacy");
         Files.writeString(state.resolve("links.tsv"),tag.ref()+"\tDEMO123\n");
+        inventory.reset();
+        Service.discover(cloud,new PrintStream(inventory,true,StandardCharsets.UTF_8),Service.links(state.resolve("links.tsv")));
+        output=inventory.toString(StandardCharsets.UTF_8);
+        if(!output.contains("Уже настроена · Keys") || !output.contains(tag.ref()+":DEMO123") || !output.contains("Новая · Bag"))throw new AssertionError("discovery mappings");
         if(sent!=0 || !s.cycle(true) || sent!=0)throw new AssertionError("configure/dry run must not publish");
         Service failed=new Service(state,state.resolve("links.tsv"),cloud,"https://target.invalid","POST",300,
                 (a,b,c,d)->{throw new Transfer.Rejected(503);});

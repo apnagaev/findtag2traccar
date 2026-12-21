@@ -48,3 +48,50 @@ class ConfigTest(unittest.TestCase):
             result = checked_env(data)
             self.assertEqual(set(result), {"validation_error"})
             self.assertNotIn(SECRET, str(result))
+
+    def test_many_accounts(self):
+        main = sample(FINDTAG_LINKS="a"*64 + ":007", TRACCAR_URL="https://geo.example.org")
+        other = "FINDTAG_USERNAME_2=friend\nFINDTAG_PASSWORD_2=" + SECRET + "\nFINDTAG_LINKS_2="
+        env = checked_env(main + other + "\n")
+        self.assertEqual(env["unlinked"], ["2"])
+        self.assertEqual(env["accounts"]["2"]["credentials"], "friend\n" + SECRET + "\n")
+        self.assertEqual(env["accounts"]["1"]["state"], "state")
+        self.assertEqual(env["accounts"]["2"]["state"], "state-2")
+        env = checked_env(main + other + "b"*64 + ":tag02\n")
+        self.assertEqual(env["unlinked"], [])
+        self.assertEqual(env["accounts"]["2"]["links_tsv"], "b"*64 + "\ttag02\n")
+        for bad in (other + "b"*64 + ":007", other + "a"*64 + ":other",
+                    other.replace("friend", "TEST@example.invalid"),
+                    other.replace("_2", "_1"), "FINDTAG_USERNAME_2=foo"):
+            self.assertEqual(set(checked_env(main + bad)), {"validation_error"})
+
+    def test_postgres(self):
+        pg = ("FT_HA=postgres\nFT_PG_HOST=db.test\nFT_PG_DATABASE=ft\n"
+              "FT_PG_USER=ft\nFT_PG_PASSWORD=" + SECRET + "\n")
+        env = checked_env(sample() + pg)
+        self.assertEqual(env["database"], "db.test\n5432\nft\nft\n" + SECRET + "\nrequire\n")
+        for bad in (pg.replace("postgres", "local"), pg.replace("db.test", "db.test/options"),
+                    pg + "FT_PG_PORT=0", pg + "FT_PG_SSLMODE=prefer", "FT_HA=postgres\n"):
+            self.assertEqual(set(checked_env(sample() + bad)), {"validation_error"})
+
+    def test_compose_separation(self):
+        import yaml
+        from filter_plugins.findtag_env import compose_accounts
+        cfg = sample(FINDTAG_LINKS="a"*64 + ":007", TRACCAR_URL="https://geo.example.org")
+        cfg += ("FINDTAG_USERNAME_2=friend\nFINDTAG_PASSWORD_2=" + SECRET + "\nFINDTAG_LINKS_2="
+                + "b"*64 + ":008\nFT_HA=postgres\nFT_PG_HOST=db.test\nFT_PG_DATABASE=ft\n"
+                "FT_PG_USER=ft\nFT_PG_PASSWORD=" + SECRET + "\n")
+        base = yaml.safe_load((ROOT / "compose.yaml").read_text())
+        env = checked_env(cfg)
+        result = compose_accounts(base, env, [{"item": n, "stdout": n} for n in ("1","2")])
+        self.assertNotIn(SECRET, str(result))
+        self.assertNotIn("friend", str(result))
+        self.assertNotIn("007", str([s["environment"] for s in result["services"].values()]))
+        services = result["services"]
+        self.assertEqual(set(services), {"findtag", "findtag2"})
+        for name, prefix, state in [("findtag","./config","./state"),("findtag2","./config/2","./state-2")]:
+            svc = services[name]
+            self.assertEqual(svc["environment"]["FT_HA"], "postgres")
+            self.assertEqual([v["source"] for v in svc["volumes"]],
+                             [prefix+"/account",prefix+"/links.tsv",state,"./config/postgres"])
+        self.assertNotIn("FT_HA", base["services"]["findtag"]["environment"])

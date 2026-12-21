@@ -44,8 +44,7 @@ public final class Service {
         } finally {Files.deleteIfExists(tmp);}
     }
 
-    private Map<String,String> links() throws Exception {
-        Path path=mapping;
+    static Map<String,String> links(Path path) throws Exception {
         Map<String,String> links=new LinkedHashMap<>();
         Set<String> used=new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         if(!Files.exists(path))return links;
@@ -66,15 +65,20 @@ public final class Service {
         return id.toString();
     }
 
-    static void discover(Cloud cloud, PrintStream out) throws Exception {
+    static void discover(Cloud cloud, PrintStream out, Map<String,String> linked) throws Exception {
         var devices=cloud.devices();
         if(devices.isEmpty())throw new Config("Нет доступных меток в этом аккаунте FindTag.");
         out.println("Доступно меток — "+devices.size()+". Отправка в Traccar отключена.");
-        Set<String> used=new HashSet<>();
+        Set<String> used=new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        used.addAll(linked.values());
         for(Cloud.Tag tag:devices.values()){
+            if(linked.containsKey(tag.ref())){
+                out.println("Уже настроена · "+tag.label()+"  "+tag.ref()+":"+linked.get(tag.ref()));
+                continue;
+            }
             String suggestion;
             do { suggestion=proposed(); } while(!used.add(suggestion));
-            out.println(tag.label()+"  "+tag.ref()+":"+suggestion);
+            out.println("Новая · "+tag.label()+"  "+tag.ref()+":"+suggestion);
         }
     }
 
@@ -88,8 +92,13 @@ public final class Service {
     }
 
     boolean cycle(boolean dryRun) throws Exception {
-        Map<String,String> selected=links();
+        return cycle(dryRun,null);
+    }
+
+    boolean cycle(boolean dryRun,PgState pg) throws Exception {
+        Map<String,String> selected=links(mapping);
         if(selected.isEmpty())throw new Config("Заполни FINDTAG_LINKS в .env и повтори запуск Ansible.");
+        if(pg!=null)pg.guard();
         var available=cloud.devices();
         int n=0,errors=0;
         int[] sent={0};
@@ -100,20 +109,28 @@ public final class Service {
             try {
                 String id=row.getValue();
                 Path checkpoint=state.resolve("sent-"+Cloud.digest(tag.ref()+"\n"+id+"\n"+url));
-                long after=stamp(checkpoint);
+                long local=stamp(checkpoint);
+                String binding=checkpoint.getFileName().toString();
+                long after=pg==null?local:pg.read(binding,local);
+                if(pg!=null && after>local)writeFile(checkpoint,Long.toString(after));
                 List<TagDeviceData> fixes=cloud.fixes(tag,after);
                 if(dryRun){
                     System.out.println(tag.label()+" → "+id+" | Новых точек "+fixes.size()+
                             (fixes.isEmpty()?"":" | Последняя "+Instant.ofEpochMilli(fixes.getLast().getCollectionTimeMs())));
                     continue;
                 }
-                int count=Transfer.deliver(fixes,point->transport.send(url,id,point,get),time->{
+                int count=Transfer.deliver(fixes,point->{
+                    if(pg!=null)pg.guard();
+                    transport.send(url,id,point,get);
+                },time->{
+                    if(pg!=null)pg.save(binding,time);
                     writeFile(checkpoint,Long.toString(time));
                     sent[0]++;
                 });
                 if(count>0)log("Метка №"+n+" · передано "+count+" · время позиции "+Instant.ofEpochMilli(fixes.getLast().getCollectionTimeMs()));
                 if(after==0 && fixes.isEmpty())log("Метка №"+n+" · в FindTag пока нет пригодных координат.");
-            }catch(Cloud.Error e){
+            }catch(PgState.Lost e){throw e;}
+            catch(Cloud.Error e){
                 if("authenticationFailed".equals(e.code) || "loginCooldown".equals(e.code))throw e;
                 errors++;log("Метка №"+n+" · "+explain(e));
             }catch(IOException e){errors++;log("Метка №"+n+" · "+explain(e));}
@@ -125,6 +142,9 @@ public final class Service {
 
     static String explain(Exception e) {
         if(e instanceof Config)return e.getMessage();
+        if(e instanceof PgState.Lost && e.getCause() instanceof java.sql.SQLException sql)return explain(sql);
+        if(e instanceof java.sql.SQLException sql)return "PostgreSQL · SQLSTATE "+sql.getSQLState()+" · проверь соединение, TLS и права.";
+        if(e instanceof PgState.Lost)return "PostgreSQL · нет блокировки отправителя.";
         if(e instanceof Cloud.Error x)return switch(x.code){
             case "authenticationFailed" -> "FindTag · требуется повторный вход. Проверь логин и пароль.";
             case "loginCooldown" -> "FindTag · пауза перед повторной авторизацией.";
@@ -145,6 +165,50 @@ public final class Service {
     }
 
     static void log(String s){System.out.println(Instant.now()+"  "+s);}
+    static final Path PG=Path.of("/run/findtag/postgres");
+
+    int clustered(Path account,String cmd,Path dbConfig) throws Exception {
+        boolean run=cmd.equals("run");
+        String login=Files.readAllLines(account).getFirst();
+        if(run)Files.deleteIfExists(health);
+        while(true){
+            try(var pg=new PgState(dbConfig)){
+                boolean reported=false;
+                while(!pg.acquire(login)){
+                    if(!run)throw new Config("Аккаунт уже обрабатывается другим узлом.");
+                    if(!reported){log("Роль STANDBY · отправка отключена");reported=true;}
+                    writeFile(health,Long.toString(System.currentTimeMillis()));
+                    Thread.sleep(10000L);
+                }
+                if(!run)return cycle(cmd.equals("check"),pg)?0:1;
+                Files.deleteIfExists(health);
+                log("Роль ACTIVE · блокировка PostgreSQL получена");
+                while(true){
+                    boolean ok;
+                    try{ok=cycle(false,pg);}
+                    catch(PgState.Lost e){throw e;}
+                    catch(Exception e){log(explain(e));ok=false;}
+                    if(!ok){
+                        log("Цикл не завершён · освобождаю блокировку для резерва");
+                        break;
+                    }
+                    for(int left=interval;left>0;left-=10){
+                        Thread.sleep(Math.min(10,left)*1000L);
+                        pg.guard();
+                    }
+                }
+            }catch(java.sql.SQLException | PgState.Lost e){
+                if(!run)throw e;
+                log(explain(e)+" Передача приостановлена.");
+                Files.deleteIfExists(health);
+                Thread.sleep(10000L);
+                continue;
+            }
+            Files.deleteIfExists(health);
+            Thread.sleep(Math.min(interval,60)*1000L);
+        }
+    }
+
     static int run(String cmd) throws Exception {
         Path dir=Path.of("/state");
         int interval=Integer.parseInt(System.getenv().getOrDefault("INTERVAL_SECONDS","300"));
@@ -154,11 +218,16 @@ public final class Service {
             long age=System.currentTimeMillis()-stamp(ok);
             return age>=0 && age<=(2L*interval+120)*1000?0:1;
         }
+        if("db-check".equals(cmd)){
+            try(var pg=new PgState(PG)){pg.prepare();}
+            log("PostgreSQL · таблица готова");
+            return 0;
+        }
         if(!Set.of("run","discover","check","once").contains(cmd))
             throw new Config("Доступны discover, check, once, run, health.");
         Path account=Path.of("/run/findtag/account");
         if(cmd.equals("discover")){
-            discover(new Cloud(account),System.out);
+            discover(new Cloud(account),System.out,links(Path.of("/run/findtag/links.tsv")));
             return 0;
         }
         try(var channel=FileChannel.open(dir.resolve("worker.lock"),StandardOpenOption.WRITE,StandardOpenOption.CREATE);
@@ -167,9 +236,12 @@ public final class Service {
             var service=new Service(dir,Path.of("/run/findtag/links.tsv"),new Cloud(account),
                 System.getenv().getOrDefault("TRACCAR_URL",""),
                 System.getenv().getOrDefault("TRACCAR_METHOD","POST"),interval,Transfer::send);
+            String mode=System.getenv().getOrDefault("FT_HA","local");
+            if(cmd.equals("run"))log("FindTag → Traccar 1.2 · интервал "+interval+" с · "+(service.get?"GET":"POST")+" · "+mode);
+            if(mode.equals("postgres"))return service.clustered(account,cmd,PG);
+            if(!mode.equals("local") || Files.exists(PG))throw new Config("Проверь FT_HA. Отправка отключена.");
             if(!cmd.equals("run"))return service.cycle(cmd.equals("check"))?0:1;
             Files.deleteIfExists(service.health);
-            log("FindTag → Traccar 1.1 · интервал "+interval+" с · "+(service.get?"GET":"POST"));
             while(true){
                 try {service.cycle(false);}
                 catch(Exception e){log(explain(e));}

@@ -5,12 +5,21 @@
   gather_facts: false
   any_errors_fatal: true
 
-  pre_tasks:
-    - name: Проверить выбор одного узла
-      ansible.builtin.assert:
-        that: ansible_play_hosts_all | length == 1
-        fail_msg: "Укажи --limit с одним хостом группы docker. Два независимых экземпляра будут дублировать точки."
+  serial: 1
+  order: sorted
+  vars:
+    ft_first: "{{ ansible_play_hosts_all | sort | first }}"
+    ft_run:
+      - docker
+      - run
+      - --rm
+      - --read-only
+      - --cap-drop=ALL
+      - --security-opt=no-new-privileges
+      - --tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+      - "--user={{ ft.FT_UID }}:{{ ft.FT_GID }}"
 
+  pre_tasks:
     - name: Прочитать и проверить локальный .env на управляющем узле
       ansible.builtin.set_fact:
         ft: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/.env', rstrip=false) | findtag_env }}"
@@ -25,13 +34,33 @@
     - name: Определить каталог приложения и режим
       ansible.builtin.set_fact:
         ft_dir: "{{ ft.FT_ROOT }}"
-        ft_discover: "{{ ft.links_tsv | length == 0 }}"
+        ft_lookup: "{{ findtag_discover | default(ft.unlinked | first | default('')) | string }}"
+        ft_ha: "{{ ft.FT_HA == 'postgres' }}"
+        ft_numbers: "{{ ft.accounts.keys() | list }}"
+
+    - name: Проверить номер аккаунта
+      ansible.builtin.assert:
+        that: ft_lookup == '' or ft_lookup in ft_numbers
+        fail_msg: "Укажи существующий номер через -e findtag_discover=N."
+
+    - name: Определить режим
+      ansible.builtin.set_fact:
+        ft_discover: "{{ ft_lookup != '' }}"
+
+    - name: Проверить выбор узлов
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all | length == 1 or (ft_ha and not ft_discover and ansible_play_hosts_all | length == 2)
+          - ft_discover or ft.unlinked | length == 0
+        fail_msg: >-
+          Для списка меток или локального режима укажи --limit с одним хостом.
+          Два узла требуют FT_HA=postgres и заполненных привязок всех аккаунтов.
 
     - name: Показать план выполнения
       ansible.builtin.debug:
         msg: >-
           {{ inventory_hostname }} · {{ ft_dir }} · {{ ft.FT_REF }} ·
-          {{ 'только список меток' if ft_discover else 'сборка и запуск' }}
+          {{ 'список меток аккаунта ' ~ ft_lookup if ft_discover else ft.FT_HA ~ ' · аккаунтов ' ~ (ft_numbers | length) }}
 
     - name: Завершить проверку параметров без изменения хоста
       ansible.builtin.meta: end_play
@@ -66,7 +95,7 @@
       ansible.builtin.git:
         repo: "{{ ft.FT_REPO_URL }}"
         dest: "{{ ft_dir }}/src"
-        version: "{{ ft.FT_REF }}"
+        version: "{{ ft.FT_REF if inventory_hostname == ft_first else hostvars[ft_first].ft_git.after }}"
         update: true
         force: false
         recursive: false
@@ -103,37 +132,35 @@
             state: directory
             prefix: findtag-discover-
           register: ft_tmp
+          changed_when: false
 
-        - name: Передать учётные данные только на время опроса
+        - name: Подготовить вход и существующие привязки выбранного аккаунта
           ansible.builtin.copy:
-            dest: "{{ ft_tmp.path }}/account"
-            content: "{{ ft.FINDTAG_USERNAME }}\n{{ ft.FINDTAG_PASSWORD }}\n"
+            dest: "{{ ft_tmp.path }}/{{ item }}"
+            content: "{{ ft.accounts[ft_lookup].credentials if item == 'account' else ft.accounts[ft_lookup].links_tsv }}"
             owner: "{{ ft.FT_UID }}"
             group: "{{ ft.FT_GID }}"
             mode: '0600'
+          loop: [account, links.tsv]
+          changed_when: false
           no_log: true
           diff: false
 
         - name: Запросить имена меток и варианты привязки
-          ansible.builtin.command:
-            argv:
-              - docker
-              - run
-              - --rm
-              - --read-only
-              - --cap-drop=ALL
-              - --security-opt=no-new-privileges
-              - --tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
-              - "--user={{ ft.FT_UID }}:{{ ft.FT_GID }}"
+          vars:
+            ft_args:
               - "--mount=type=bind,src={{ ft_tmp.path }}/account,dst=/run/findtag/account,readonly"
+              - "--mount=type=bind,src={{ ft_tmp.path }}/links.tsv,dst=/run/findtag/links.tsv,readonly"
               - "{{ ft_image }}"
               - discover
+          ansible.builtin.command:
+            argv: "{{ ft_run + ft_args }}"
           register: ft_inventory
           changed_when: false
 
         - name: Выбрать нужные пары из списка
           ansible.builtin.debug:
-            msg: "{{ ft_inventory.stdout_lines + ['Укажи нужные пары через запятую в FINDTAG_LINKS, проверь TRACCAR_URL и запусти плейбук ещё раз.'] }}"
+            msg: "{{ ft_inventory.stdout_lines + ['Добавь выбранные новые пары через запятую в ' ~ ft.accounts[ft_lookup].field ~ '. Сохрани прежние ID.'] }}"
 
       always:
         - name: Удалить временные данные входа
@@ -141,6 +168,7 @@
             state: absent
             path: "{{ ft_tmp.path }}"
           when: ft_tmp.path is defined
+          changed_when: false
 
     - name: Развернуть выбранные метки
       when: not ft_discover
@@ -151,21 +179,87 @@
             path: "{{ ft_dir }}/config"
             mode: '0700'
 
-        - name: Подготовить постоянное состояние вне Git
+        - name: Проверить доступность PostgreSQL до смены контейнеров
+          when: ft_ha
+          block:
+            - name: Создать временный каталог для проверки базы
+              ansible.builtin.tempfile:
+                state: directory
+                prefix: findtag-db-
+              register: ft_db_tmp
+              changed_when: false
+
+            - name: Подготовить параметры PostgreSQL для проверки
+              ansible.builtin.copy:
+                dest: "{{ ft_db_tmp.path }}/postgres"
+                content: "{{ ft.database }}"
+                owner: "{{ ft.FT_UID }}"
+                group: "{{ ft.FT_GID }}"
+                mode: '0600'
+              changed_when: false
+              no_log: true
+              diff: false
+
+            - name: Проверить подключение и подготовить таблицу отметок
+              vars:
+                ft_args:
+                  - "--mount=type=bind,src={{ ft_db_tmp.path }}/postgres,dst=/run/findtag/postgres,readonly"
+                  - "{{ ft_image }}"
+                  - db-check
+              ansible.builtin.command:
+                argv: "{{ ft_run + ft_args }}"
+              changed_when: false
+          always:
+            - name: Удалить временные данные подключения
+              ansible.builtin.file:
+                state: absent
+                path: "{{ ft_db_tmp.path }}"
+              when: ft_db_tmp.path is defined
+              changed_when: false
+
+        - name: Проверить существующую конфигурацию
+          ansible.builtin.stat:
+            path: "{{ ft_dir }}/config/postgres"
+            get_checksum: false
+          register: ft_old_db
+
+        - name: Защитить работающую пару от случайного перехода в локальный режим
+          ansible.builtin.assert:
+            that: ft_ha or not ft_old_db.stat.exists or (findtag_return_local | default(false) | bool)
+            fail_msg: "Сначала останови второй узел и сверь отметки. Для возврата укажи -e findtag_return_local=true."
+
+        - name: Записать соединение с общей БД вне Git
+          ansible.builtin.copy:
+            dest: "{{ ft_dir }}/config/postgres"
+            content: "{{ ft.database }}"
+            owner: "{{ ft.FT_UID }}"
+            group: "{{ ft.FT_GID }}"
+            mode: '0600'
+          when: ft_ha
+          no_log: true
+          diff: false
+
+        - name: Удалить прежнюю конфигурацию PostgreSQL при возврате на один узел
           ansible.builtin.file:
+            path: "{{ ft_dir }}/config/postgres"
+            state: absent
+          when: not ft_ha and ft_old_db.stat.exists
+
+        - name: Создать закрытые каталоги дополнительных аккаунтов
+          ansible.builtin.file:
+            path: "{{ ft_dir }}/{{ ft.accounts[item].config }}"
             state: directory
-            path: "{{ ft_dir }}/state"
+            mode: '0700'
+          loop: "{{ ft_numbers | difference(['1']) }}"
+
+        - name: Подготовить раздельное состояние вне Git
+          ansible.builtin.file:
+            path: "{{ ft_dir }}/{{ ft.accounts[item].state }}"
+            state: directory
             owner: "{{ ft.FT_UID }}"
             group: "{{ ft.FT_GID }}"
             mode: '0700'
-
-        - name: Установить Compose из той же версии Git
-          ansible.builtin.copy:
-            remote_src: true
-            src: "{{ ft_dir }}/src/compose.yaml"
-            dest: "{{ ft_dir }}/compose.yaml"
-            mode: '0640'
-          register: ft_compose
+          loop: "{{ ft_numbers }}"
 
         - name: Передать в Compose только параметры запуска
           ansible.builtin.copy:
@@ -181,27 +275,48 @@
           register: ft_runtime
           diff: false
 
-        - name: Создать файл с учётными данными вне контекста сборки
+        - name: Создать файлы с учётными данными вне контекста сборки
           ansible.builtin.copy:
-            dest: "{{ ft_dir }}/config/account"
-            content: "{{ ft.FINDTAG_USERNAME }}\n{{ ft.FINDTAG_PASSWORD }}\n"
+            dest: "{{ ft_dir }}/{{ ft.accounts[item].config }}/account"
+            content: "{{ ft.accounts[item].credentials }}"
             owner: "{{ ft.FT_UID }}"
             group: "{{ ft.FT_GID }}"
             mode: '0600'
+          loop: "{{ ft_numbers }}"
           no_log: true
           diff: false
-          register: ft_account
 
         - name: Сохранить соответствия меток и устройств Traccar
           ansible.builtin.copy:
-            dest: "{{ ft_dir }}/config/links.tsv"
-            content: "{{ ft.links_tsv }}"
+            dest: "{{ ft_dir }}/{{ ft.accounts[item].config }}/links.tsv"
+            content: "{{ ft.accounts[item].links_tsv }}"
             owner: "{{ ft.FT_UID }}"
             group: "{{ ft.FT_GID }}"
             mode: '0600'
+          loop: "{{ ft_numbers }}"
           no_log: true
           diff: false
-          register: ft_links
+
+        - name: Прочитать метаданные файлов для пересоздания изменившихся сервисов
+          vars:
+            ft_path: "{{ ft_dir }}/{{ ft.accounts[item].config }}"
+          ansible.builtin.command:
+            argv: "{{ ['stat', '--format=%i %z', ft_path ~ '/account', ft_path ~ '/links.tsv'] + ([ft_dir ~ '/config/postgres'] if ft_ha else []) }}"
+          loop: "{{ ft_numbers }}"
+          register: ft_revisions
+          changed_when: false
+
+        - name: Взять Compose из той же версии Git
+          ansible.builtin.slurp:
+            src: "{{ ft_dir }}/src/compose.yaml"
+          register: ft_base
+
+        - name: Сформировать Compose для выбранных аккаунтов
+          ansible.builtin.copy:
+            dest: "{{ ft_dir }}/compose.yaml"
+            content: "{{ ft_base.content | b64decode | from_yaml | findtag_compose(ft, ft_revisions.results) | to_nice_yaml(indent=2, width=4096, sort_keys=false) }}"
+            mode: '0640'
+          register: ft_compose
 
         - name: Проверить итоговый Compose
           ansible.builtin.command:
@@ -209,16 +324,10 @@
             argv: [docker, compose, --env-file, .env, -f, compose.yaml, config, --quiet]
           changed_when: false
 
-        - name: Проверить состояние перед запуском
+        - name: Обновить сервисы проекта и дождаться рабочего состояния
           ansible.builtin.command:
             chdir: "{{ ft_dir }}"
-            argv: [docker, compose, --env-file, .env, -f, compose.yaml, ps, --status, running, --quiet, findtag]
-          changed_when: false
-          register: ft_running
-
-        - name: Запустить сервис и дождаться успешной синхронизации
-          vars:
-            ft_up:
+            argv:
               - docker
               - compose
               - --env-file
@@ -228,13 +337,11 @@
               - up
               - --detach
               - --no-build
+              - --remove-orphans
               - --wait
               - --wait-timeout
               - "{{ ft.FT_WAIT_SECONDS }}"
-            ft_recreate: "{{ ft_account.changed or ft_links.changed }}"
-          ansible.builtin.command:
-            chdir: "{{ ft_dir }}"
-            argv: "{{ ft_up + (['--force-recreate'] if ft_recreate else []) + ['findtag'] }}"
+          register: ft_up
           changed_when: >-
-            ft_running.stdout | trim | length == 0 or ft_recreate or ft_compose.changed
-            or ft_runtime.changed or ft_build.changed
+            ft_compose.changed or ft_runtime.changed or ft_build.changed or
+            (ft_up.stderr is search('Started|Created|Removed|Recreated'))

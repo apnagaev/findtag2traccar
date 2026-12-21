@@ -11,3 +11,6 @@ keytool -genkeypair -alias localhost -keyalg RSA -keysize 2048 -validity 2 \
   -dname "CN=localhost" -ext "SAN=ip:127.0.0.1"
 java -cp "$cp:$tmp" biz.nagaev.tagbridge.TransferTest "$tmp/test.p12"
 timeout 20 java -cp "$cp:$tmp" biz.nagaev.tagbridge.CloudFixture
+if [ -n "${FT_TEST_PG_FILE:-}" ]; then
+  timeout 45 java -cp "$cp:$tmp:lib/postgresql.jar" biz.nagaev.tagbridge.PgFixture "$FT_TEST_PG_FILE"
+fi
