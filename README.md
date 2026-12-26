@@ -8,21 +8,23 @@
 
 Ansible получает код из GitHub на одном или двух узлах группы `docker`, собирает локальный образ с тегом по SHA коммита и запускает его через Docker Compose. При повторном запуске тот же образ используется из локального хранилища. Готовый архив образа и отдельный сервер сборки не нужны.
 
+**Сервис уже работает?** [Добавить метку в свой аккаунт](#новая-метка-в-уже-подключённом-аккаунте) · [Подключить ещё один аккаунт](#второй-и-последующие-аккаунты)
+
 ## Подготовка
 
 На управляющей машине нужны Git, Ansible Core и inventory с группой `docker`. Плейбук использует встроенные модули Ansible. На выбранном узле нужны Linux x86_64, Python 3, Git, Docker Engine, Compose v2.20 или новее и доступ к sudo через Ansible. Установка рассчитана на обычный Docker с root-демоном. На Docker-узле должны быть доступны GitHub, Docker Hub, gcr.io, server.findtag.top и HTTPS-адрес приёма OsmAnd. Входящие порты не открываются.
 
-Команды ниже выполняются на управляющей машине. Замени `docker1.example.org` на имя одного узла в своём inventory. Если inventory уже есть, менять его не нужно. Пример структуры приведён в [inventory.example.yml](inventory.example.yml).
+Команды ниже выполняются на управляющей машине. Замени `docker1.example.org` и `docker2.example.org` именами из своего inventory, а `ansible@example.org` — своим SSH-пользователем. Проверь пути к inventory `hosts` и ключу `keys/id_ansible` относительно `/ansible`. Если inventory уже есть, менять его не нужно. Пример структуры приведён в [inventory.example.yml](inventory.example.yml).
 
 ```bash
 cd /ansible
 git clone https://github.com/apnagaev/findtag2traccar.git findtag2traccar
 cd findtag2traccar
-install -m 600 .env.example .env
+[ -e .env ] || install -m 600 .env.example .env
 nano .env
 ```
 
-Команда `install` нужна только для первой настройки. При обновлении она затрёт значения. Если `/ansible` уже является Git-репозиторием, можно клонировать этот проект отдельно и указывать абсолютный путь к плейбуку.
+Команда `install` нужна только при первой настройке. Если `.env` уже существует, пропусти её, чтобы сохранить настройки. Если `/ansible` уже является Git-репозиторием, можно клонировать этот проект отдельно и указывать абсолютный путь к плейбуку.
 
 ## Переменные
 
@@ -43,16 +45,15 @@ nano .env
 
 ## Первый запуск
 
-Укажи учётные данные FindTag, заполни `TRACCAR_URL` и оставь `FINDTAG_LINKS=` пустым. Удобно задать функцию в Bash на время текущей сессии.
+При первой настройке укажи учётные данные FindTag, заполни `TRACCAR_URL` и оставь `FINDTAG_LINKS=` пустым. Для проверки параметров добавь к команде `--check`. Чтобы получить список меток, выполни её без этого флага.
 
 ```bash
 cd /ansible
-deploy_findtag2traccar() {
-  ansible-playbook findtag2traccar/install_findtag2traccar.yaml \
-    -i hosts --key-file keys/id_ansible -u ansible@example.org "$@"
-}
-deploy_findtag2traccar --limit docker1.example.org --check
-deploy_findtag2traccar --limit docker1.example.org
+ansible-playbook findtag2traccar/install_findtag2traccar.yaml \
+  -i hosts \
+  --key-file keys/id_ansible \
+  -u ansible@example.org \
+  --limit docker1.example.org
 ```
 
 Режим `--check` проверяет выбор узла и параметры без подключения к Docker. Обычный запуск получает исходники на целевом узле в `FT_ROOT/src`, собирает образ и выполняет разовую команду `discover`. Она показывает имя каждой метки и пару `отпечаток:предложенный_ID`. Точки в Traccar при этом не отправляются. Постоянный сервис в этом режиме не создаётся, ранее запущенный сервис продолжает работать. Временный файл входа удаляется в блоке `always`.
@@ -65,66 +66,135 @@ deploy_findtag2traccar --limit docker1.example.org
 FINDTAG_LINKS=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:tag001,bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:tag002
 ```
 
-4. Отключи автопередачу этих меток в других экземплярах моста. Оригинальный FindTag можно оставить. Повтори запуск.
+4. Отключи автопередачу этих меток в других независимых экземплярах моста. Оригинальный FindTag можно оставить. Сохрани изменения и повтори запуск.
 
 ```bash
 cd /ansible
 nano findtag2traccar/.env
-deploy_findtag2traccar --limit docker1.example.org
+ansible-playbook findtag2traccar/install_findtag2traccar.yaml \
+  -i hosts \
+  --key-file keys/id_ansible \
+  -u ansible@example.org \
+  --limit docker1.example.org
 ```
 
 Плейбук проверит Compose, запустит сервис и дождётся первого успешного цикла. Метка без координат не считается ошибкой связи. Сверь время и позицию на карте с FindTag. Если на этом хосте уже был установлен старый вариант из архива, останови его перед переключением. При необходимости сохрани и перенеси файлы `state/sent-*` при остановленных процессах, чтобы не повторить последнюю точку. Повторно используй прежние идентификаторы и тот же URL.
 
 ## Как добавить метку или аккаунт
 
-Обнови копию проекта на Ansible-машине. При переходе с 1.1 оставь прежний `.env`, `FINDTAG_LINKS`, адрес Traccar и каталог состояния. Проверь, что `FT_REF` указывает на новую версию. Если указан SHA версии 1.1, поменяй его на актуальный SHA или `main`. Команды ниже выполняются в одной сессии Bash.
+### Новая метка в уже подключённом аккаунте
+
+Если метка уже видна в приложении FindTag, начни с шага 1. **Оставь текущие привязки в `.env`.** Шаги 1, 3 и 4 выполняются на управляющей машине Ansible. В командах замени `docker1.example.org` именем узла из inventory, `ansible@example.org` — своим SSH-пользователем. Проверь пути `hosts` и `keys/id_ansible` относительно `/ansible`.
+
+#### 1. Найди метку в нужном аккаунте
+
+Для запроса списка выбери **один Docker-хост**, даже если сервис работает на двух. Плейбук запускает разовый поиск без остановки работающих контейнеров. Фраза «Отправка в Traccar отключена» относится только к этому запросу.
+
+| Аккаунт | Параметр поиска | Куда добавить пару | Сервис для проверки |
+|---|---|---|---|
+| Первый | `-e findtag_discover=1` | `FINDTAG_LINKS` | `findtag` |
+| Второй | `-e findtag_discover=2` | `FINDTAG_LINKS_2` | `findtag2` |
+| Третий | `-e findtag_discover=3` | `FINDTAG_LINKS_3` | `findtag3` |
+
+Для первого аккаунта выполни команду ниже. Для второго замени последнюю строку на `-e findtag_discover=2`.
 
 ```bash
 cd /ansible
-git -C findtag2traccar pull --ff-only
-deploy_findtag2traccar() {
-  ansible-playbook findtag2traccar/install_findtag2traccar.yaml \
-    -i hosts --key-file keys/id_ansible -u ansible@example.org "$@"
-}
+ansible-playbook findtag2traccar/install_findtag2traccar.yaml \
+  -i hosts \
+  --key-file keys/id_ansible \
+  -u ansible@example.org \
+  --limit docker1.example.org \
+  -e findtag_discover=1
 ```
 
-Замени имена хостов и SSH-пользователя на свои. Везде ниже запуск с одним узлом обязателен для получения списка меток. На этом этапе плейбук не изменяет конфигурацию запущенных контейнеров.
-
-### Новая метка в уже подключённом аккаунте
-
-1. Добавь метку в приложении FindTag и проверь, что она появилась в нужной учётной записи.
-2. Запроси список меток первого аккаунта. В `.env` ничего очищать не надо.
-
-```bash
-deploy_findtag2traccar --limit docker1.example.org -e findtag_discover=1
-```
-
-Строка `Уже настроена` показывает сохранённую пару. Строка `Новая` содержит полный отпечаток и предложенный ID. Например, для новой метки «Ключи» результат может выглядеть так.
+Найди строку `Новая` с названием нужной метки. Пример с вымышленными данными для первого аккаунта.
 
 ```text
+Уже настроена · Рюкзак [aaaaaaaa]  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:tag001
+Уже настроена · Сумка [bbbbbbbb]  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:tag002
 Новая · Ключи [cccccccc]  cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:demo003
 ```
 
-3. Для нового устройства в Traccar укажи `demo003` в поле «Идентификатор» из примера выше. У себя возьми значение после двоеточия из фактической строки. Для уже созданного устройства используй его существующий идентификатор. При следующем запросе предложение для ещё не сохранённой метки изменится.
-4. В `/ansible/findtag2traccar/.env` допиши новую пару после запятой в конец `FINDTAG_LINKS`. Сохрани обе части старых пар. Повтори развёртывание без `-e findtag_discover`. В локальном режиме выбери один узел, в HA оба.
+Скопируй пару целиком, от первого символа длинного отпечатка до конца ID. Имя и короткий код в квадратных скобках пропусти. Для новой метки при следующем поиске может появиться другой ID, поэтому используй один и тот же результат на шагах 2 и 3.
+
+#### 2. Создай устройство в Traccar
+
+Открой **Настройки → Устройства → Добавить**. Введи имя и вставь в поле **Идентификатор** только часть после двоеточия (в примере `demo003`). Сохрани устройство. Если оно уже есть, используй в правой части пары его действующий уникальный идентификатор. Внутренний номер записи Traccar для этого не подходит.
+
+#### 3. Допиши пару в существующую строку
 
 ```bash
-# Один узел
-deploy_findtag2traccar --limit docker1.example.org
-# В режиме HA вместо предыдущей команды
-# deploy_findtag2traccar --limit 'docker1.example.org:docker2.example.org'
+nano /ansible/findtag2traccar/.env
 ```
 
-На Docker-узле можно посмотреть список из уже развёрнутой конфигурации. Это отдельный процесс, который не отправляет точки. У версии 1.1 правая часть предлагалась заново для каждой метки, включая настроенные. У 1.2 для настроенных меток выводится сохранённый ID.
+Редактируй файл рядом с плейбуком. Файл `.env` в каталоге Docker Compose формируется автоматически. В конце строки нужного аккаунта поставь запятую и допиши новую пару `отпечаток:ID`. Сохрани старые пары без изменений. Не создавай вторую строку с тем же именем переменной.
+
+**До добавления** в первом аккаунте было две метки.
+
+```dotenv
+FINDTAG_LINKS=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:tag001,bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:tag002
+```
+
+**После добавления** в той же строке три пары.
+
+```dotenv
+FINDTAG_LINKS=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:tag001,bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:tag002,cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:demo003
+```
+
+Для второго аккаунта так же дополни только `FINDTAG_LINKS_2`. У каждого устройства должен быть свой ID. Одна физическая метка может быть доступна нескольким аккаунтам, выбери для неё один.
+
+#### 4. Примени изменения
+
+Сохрани `.env` и выполни **одну** из команд ниже **без `-e findtag_discover`**. С этим параметром плейбук снова покажет список и завершится без применения настроек.
+
+**Два хоста с `FT_HA=postgres`.** Если в группе `docker` только два нужных хоста, запусти плейбук для всей группы.
+
+```bash
+cd /ansible
+ansible-playbook findtag2traccar/install_findtag2traccar.yaml \
+  -i hosts \
+  --key-file keys/id_ansible \
+  -u ansible@example.org
+```
+
+Если в группе есть другие узлы, добавь к команде `--limit 'docker1.example.org:docker2.example.org'` со своими именами хостов.
+
+**Один хост.** В локальном режиме укажи узел, где уже работает отправка.
+
+```bash
+cd /ansible
+ansible-playbook findtag2traccar/install_findtag2traccar.yaml \
+  -i hosts \
+  --key-file keys/id_ansible \
+  -u ansible@example.org \
+  --limit docker1.example.org
+```
+
+#### 5. Проверь результат на Docker-хосте
+
+Для первого аккаунта выполни команды ниже. Для второго замени `findtag` в последней строке на `findtag2`.
 
 ```bash
 cd /docker-compose/findtag2traccar
-docker compose run --rm --no-deps findtag discover
+docker compose ps
+docker compose logs -f --tail=100 findtag
 ```
+
+В HA проверь оба узла. Сводка отправки появится на том, где у выбранного аккаунта роль `ACTIVE`. Резервный экземпляр с ролью `STANDBY` точки не отправляет.
+
+```text
+Метка №3 · передано 1 · время позиции 2026-01-15T12:30:00Z
+Синхронизация · меток 3 · передано 1 · ошибок 0
+```
+
+Проверь, что число меток в сводке увеличилось, и сверь время новой точки в Traccar. Если видно «в FindTag пока нет пригодных координат», метка уже выбрана, но сервис ещё не получил подходящую позицию. В следующих циклах `передано 0` нормально, если новых точек нет.
 
 ### Второй и последующие аккаунты
 
-Каждый аккаунт работает в отдельном контейнере с собственной сессией SDK. Для первого используй переменные без суффикса. Чтобы подключить второй, добавь в тот же `.env` три строки и впиши его логин и пароль.
+Этот шаг нужен только для **нового логина**. Если аккаунт уже работает, используй [инструкцию по добавлению метки](#новая-метка-в-уже-подключённом-аккаунте).
+
+Для второго аккаунта добавь в `/ansible/findtag2traccar/.env` три строки и впиши его логин и пароль. Сохрани параметры первого аккаунта. Каждый аккаунт работает в своём контейнере с отдельной сессией SDK.
 
 ```dotenv
 FINDTAG_USERNAME_2=
@@ -133,10 +203,16 @@ FINDTAG_LINKS_2=
 ```
 
 ```bash
-deploy_findtag2traccar --limit docker1.example.org -e findtag_discover=2
+cd /ansible
+ansible-playbook findtag2traccar/install_findtag2traccar.yaml \
+  -i hosts \
+  --key-file keys/id_ansible \
+  -u ansible@example.org \
+  --limit docker1.example.org \
+  -e findtag_discover=2
 ```
 
-Создай устройства для выбранных меток в Traccar. Вставь их пары в `FINDTAG_LINKS_2` и разверни сервисы без `-e` как в предыдущем разделе. Для третьего аккаунта используй `_3` и `-e findtag_discover=3`. Если список привязок пуст, обычный запуск на одном хосте покажет метки первого незаполненного аккаунта и завершится без смены работающих сервисов. Для развёртывания заполни все списки.
+Выполни [шаги 2–5](#2-создай-устройство-в-traccar) для второго аккаунта. Запиши выбранные пары в `FINDTAG_LINKS_2`. Для третьего аккаунта используй суффикс `_3` и `-e findtag_discover=3`. Если один из списков пуст, обычный запуск на одном хосте покажет метки первого незаполненного аккаунта и завершится без смены работающих сервисов. Перед развёртыванием заполни все списки.
 
 | Аккаунт | Переменная привязок | Сервис Compose | Файлы настроек | Локальные отметки |
 |---|---|---|---|---|
@@ -185,13 +261,23 @@ FT_PG_SSLMODE=require
 При первой миграции обнови узел, где уже работает отправка. Пример для docker1. Оставь docker2 выключенным для этого проекта до успешного цикла на docker1. Не меняй ID и URL. Первый активный процесс переносит отметки `sent-*` из локального состояния и берёт максимум локального и общего времени.
 
 ```bash
-deploy_findtag2traccar --limit docker1.example.org
+cd /ansible
+ansible-playbook findtag2traccar/install_findtag2traccar.yaml \
+  -i hosts \
+  --key-file keys/id_ansible \
+  -u ansible@example.org \
+  --limit docker1.example.org
 ```
 
 Убедись по журналу docker1, что есть `Роль ACTIVE` и синхронизация без ошибок для каждого аккаунта. После этого разверни пару. Этот же запуск используй для следующих обновлений.
 
 ```bash
-deploy_findtag2traccar --limit 'docker1.example.org:docker2.example.org'
+cd /ansible
+ansible-playbook findtag2traccar/install_findtag2traccar.yaml \
+  -i hosts \
+  --key-file keys/id_ansible \
+  -u ansible@example.org \
+  --limit 'docker1.example.org:docker2.example.org'
 ```
 
 Плейбук обрабатывает узлы по одному в алфавитном порядке и берёт тот же SHA для второго. Храни единую управляющую копию `.env`. Не меняй адрес общей базы во время работы пары. Для миграции на другую БД сначала останови отправку на обоих хостах и перенеси таблицу отметок.
@@ -227,15 +313,27 @@ docker compose up -d
 
 Первые две команды только показывают состояние. Последние три останавливают рабочий процесс, делают проверку без отправки и запускают его заново. Если нужен только журнал, остановка не требуется. Команда `once` вместо `check` передаст новые точки за один цикл. Не запускай второй процесс с отдельным каталогом состояния для тех же меток. Для переноса между узлами сначала останови прежний сервис, затем перенеси состояние и запусти плейбук с новым `--limit`.
 
-Чтобы добавить метки, можно выполнить на Docker-узле `docker compose run --rm --no-deps findtag discover` и дополнить `FINDTAG_LINKS` на управляющей машине. После правок повтори запуск Ansible. Пустая строка включает режим получения списка и не отключает уже работающий сервис. Для остановки используй `docker compose stop findtag`.
+Для [добавления метки в действующий аккаунт](#новая-метка-в-уже-подключённом-аккаунте) используй разовый поиск на Ansible-машине. Для остановки сервиса в локальном режиме используй `docker compose stop findtag`.
 
-Для обновления на управляющей машине выполни следующие команды в сессии, где задана функция запуска.
+### Обновление проекта
+
+Переход с 1.1 на 1.2 требует обновления плейбука и фильтра `filter_plugins/findtag_env.py` на управляющей машине. Сохрани существующий `.env`, привязки, адрес Traccar и каталог состояния. Если `FT_REF` закреплён на версии 1.1, укажи актуальный проверенный SHA или `main`.
 
 ```bash
 cd /ansible
+git -C findtag2traccar status --short
 git -C findtag2traccar pull --ff-only
-deploy_findtag2traccar --limit docker1.example.org
 ```
+
+Если Git прервал обновление из-за локальных правок, сначала сохрани их и заверши обновление. Проверь поддержку выбора аккаунта и HA на управляющей машине. Обе команды должны вывести совпадения.
+
+```bash
+cd /ansible
+grep -n 'findtag_discover' findtag2traccar/install_findtag2traccar.yaml
+grep -n 'FT_HA' findtag2traccar/filter_plugins/findtag_env.py
+```
+
+Затем [примени конфигурацию](#4-примени-изменения) для своего режима. При первом переходе на два узла следуй [порядку миграции](#переход-с-одного-узла).
 
 Чтобы откатить код, задай проверенный SHA в `FT_REF` и повтори запуск. При изменении самого плейбука или формата переменных проверь совместимость управляющей копии с выбранной версией. Старые образы не удаляются автоматически. Для пересборки той же версии с новым базовым JDK выполни в каталоге приложения на узле `docker build --pull -t "$(sed -n 's/^FT_IMAGE=//p' .env)" ./src`, затем `docker compose up -d --force-recreate`.
 
